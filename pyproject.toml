@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "icebreak-pair-accum"
+version = "0.1.0"
+description = "Batch-invariant micro-batch gradient accumulation and escort convoy ranking for polar icebreaker supply scheduling"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
