@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from dataclasses import replace
 import threading
 from typing import Any, Sequence
 
+from .bucket_packing import (
+    PACKING_MODE_CORRIDOR_ISOLATED,
+    SUPPORTED_PACKING_MODES,
+    BucketPackingPlanner,
+)
 from .cargo_weight_step import CargoWeightStepper, config_from_rule
 from .convoy_rank_merge import ConvoyRankMerger, LegContribution, ShardAccumulator
 from .floe_drift_arbiter import ArbiterConfig, FloeDriftArbiter
@@ -28,6 +34,7 @@ class PolarConvoyWorkflow:
         self._intake = LegIntakeFacade()
         self._aligner = HullEscortAligner()
         self._arbiter = FloeDriftArbiter()
+        self._planner = BucketPackingPlanner(self._intake)
         self._merger = ConvoyRankMerger(self._arbiter)
         active_rule = self._store.get_active_epoch()
         self._stepper = CargoWeightStepper(config_from_rule(active_rule))
@@ -61,12 +68,44 @@ class PolarConvoyWorkflow:
         while len(self._retract_cache) > self._max_retract_cache:
             self._retract_cache.popitem(last=False)
 
+    @staticmethod
+    def _alignment_for_pack(alignment, pack_corridor: str | None):
+        """Project a whole-batch alignment report onto one corridor pack.
+
+        Feature vectors and shifted resistance are leg-local epoch-anchored values, and softmax
+        verdicts are grouped per corridor upstream, so projecting never changes a contribution;
+        it only enforces that each pack reduces against its own lane state.
+        """
+        if pack_corridor is None:
+            return alignment
+        legs = tuple(leg for leg in alignment.aligned_legs if leg.corridor == pack_corridor)
+        return replace(
+            alignment,
+            aligned_legs=legs,
+            corridor_moments={pack_corridor: alignment.corridor_moments[pack_corridor]},
+            total_active=sum(1 for leg in legs if leg.is_active),
+            total_masked=sum(1 for leg in legs if not leg.is_active),
+        )
+
     def submit_convoy_batch(
-        self, batch_key: str, raw_legs: Sequence[LegCandidate | dict[str, Any]], flush: bool = True
+        self,
+        batch_key: str,
+        raw_legs: Sequence[LegCandidate | dict[str, Any]],
+        flush: bool = True,
+        packing_mode: str = PACKING_MODE_CORRIDOR_ISOLATED,
     ) -> dict[str, Any]:
-        """Execute intake -> align -> arbitrate -> merge -> weight step -> WAL checkpoint."""
+        """Execute intake -> packing -> align -> arbitrate -> merge -> weight step -> WAL checkpoint.
+
+        Corridor-isolated packing (default) reduces every corridor as its own whole batch inside
+        one idempotent submission, so mixed-length multi-corridor input yields exactly the same
+        per-corridor rankings as independent per-corridor submissions, without extra commit rows.
+        """
         if not isinstance(batch_key, str) or not batch_key.strip():
             raise IntakeError("batch_key must be a non-empty string")
+        if packing_mode not in SUPPORTED_PACKING_MODES:
+            raise IntakeError(
+                f"Unsupported packing_mode {packing_mode!r}; expected one of {SUPPORTED_PACKING_MODES}"
+            )
         candidates = self._coerce_candidates(raw_legs)
 
         with self._lock:
@@ -75,9 +114,18 @@ class PolarConvoyWorkflow:
                 self._stepper.switch_epoch(rule)
                 self._accumulator = ShardAccumulator(epoch_id=rule.epoch_id)
 
+            # Intake stays whole-batch: watermark fencing, masking, digest and commit counters
+            # are computed once and are identical for every packing layout.
             filtered = self._intake.filter_and_order(candidates, IntakePolicy(rule.epoch_id, rule.watermark_ts))
+            # Alignment and arbitration run exactly once over the full batch. Moments are
+            # corridor buckets anyway, softmax groups are per corridor, and leg-local feature
+            # vectors are epoch-anchored, so pack projections below reproduce standalone results.
             alignment = self._aligner.align_batch(filtered, HullNormConfig(rule.epoch_id, rule.baseline_resistance_kpa))
             drift = self._arbiter.arbitrate_batch(filtered, ArbiterConfig(rule.epoch_id, rule.max_drift_kpa, rule.temperature))
+            # One shared corridor partition feeds packing plan, ranking ledgers, and isolation audit.
+            plan, rankings, isolation = self._planner.plan_rank_and_isolate(
+                filtered, drift.decisions, packing_mode
+            )
 
             commit_rec, already_applied = self._store.record_convoy_commit(
                 batch_key=batch_key, epoch_id=rule.epoch_id, active_digest=filtered.active_digest,
@@ -88,16 +136,31 @@ class PolarConvoyWorkflow:
                 latest_ckpt = self._store.get_latest_checkpoint(rule.epoch_id)
                 return {
                     "batch_key": batch_key, "epoch_id": rule.epoch_id, "idempotent_replay": True,
+                    "packing_mode": packing_mode, "packing": plan.to_dict(),
                     "commit": commit_rec.to_dict(), "stepper_state": self._stepper.state().to_dict(),
                     "corridor_stats": self._accumulator.to_stats_dict(),
+                    "corridor_rankings": {cor: ranking.to_dict() for cor, ranking in sorted(rankings.items())},
+                    "isolation": isolation,
                     "checkpoint": latest_ckpt.to_dict() if latest_ckpt else None,
                 }
 
-            contribs = self._merger.build_contributions(alignment, drift, self._stepper.weights, rule.baseline_resistance_kpa)
-            shard = self._merger.reduce_contributions(rule.epoch_id, contribs)
+            # Build contributions per corridor pack so each lane is reduced in isolation, then
+            # fold once. Scaled-integer addition is associative/commutative, so a single grouped
+            # reduction is bit-identical to reducing every pack separately and merging shards.
+            all_contribs: list[LegContribution] = []
+            for pack in plan.corridor_packs:
+                pack_corridor = None if packing_mode == "mixed" else pack.corridor
+                pack_alignment = self._alignment_for_pack(alignment, pack_corridor)
+                all_contribs.extend(
+                    self._merger.build_contributions(
+                        pack_alignment, drift, self._stepper.weights, rule.baseline_resistance_kpa
+                    )
+                )
+
+            shard = self._merger.reduce_contributions(rule.epoch_id, all_contribs)
             self._accumulator = self._merger.merge_shards((self._accumulator, shard), rule.epoch_id)
             self._stepper.accumulate_shard(shard)
-            self._cache_for_retraction(batch_key, rule.epoch_id, contribs, shard)
+            self._cache_for_retraction(batch_key, rule.epoch_id, tuple(all_contribs), shard)
 
             step_payload = self._stepper.flush_step().to_dict() if flush else None
             checkpoint = self._store.save_checkpoint(
@@ -106,10 +169,14 @@ class PolarConvoyWorkflow:
             )
             return {
                 "batch_key": batch_key, "epoch_id": rule.epoch_id, "idempotent_replay": False,
+                "packing_mode": packing_mode, "packing": plan.to_dict(),
                 "active_digest": filtered.active_digest, "intake": filtered.summary.to_dict(),
                 "drift": drift.to_dict(), "step": step_payload,
                 "stepper_state": self._stepper.state().to_dict(),
-                "corridor_stats": self._accumulator.to_stats_dict(), "checkpoint": checkpoint.to_dict(),
+                "corridor_stats": self._accumulator.to_stats_dict(),
+                "corridor_rankings": {cor: ranking.to_dict() for cor, ranking in sorted(rankings.items())},
+                "isolation": isolation,
+                "checkpoint": checkpoint.to_dict(),
             }
 
     def retract_batch(self, batch_key: str, reason: str = "late_shard_retraction") -> dict[str, Any]:

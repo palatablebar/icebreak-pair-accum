@@ -145,6 +145,42 @@ class LegIntakeFacade:
             grouped[leg.candidate.corridor].append(leg)
         return {corridor: tuple(grouped[corridor]) for corridor in sorted(grouped)}
 
+    def recompose_sub_batch(
+        self,
+        epoch_id: str,
+        watermark_ts: int,
+        legs: Sequence[EvaluatedLeg],
+    ) -> FilteredLegBatch:
+        """Rebuild a self-contained filtered batch for a corridor pack without re-validation.
+
+        Packing happens strictly after causal/mask evaluation, so the sub-batch reuses the
+        existing verdicts and only recomputes the bounded summary and active digest. The
+        active digest matches what filtering the same legs standalone would produce, which
+        keeps cross-checks between mixed and isolated packing exact.
+        """
+        mask_counts: Counter[str] = Counter()
+        active_legs: list[EvaluatedLeg] = []
+        for leg in legs:
+            if leg.is_masked:
+                mask_counts[str(leg.mask_reason)] += 1
+            else:
+                active_legs.append(leg)
+        active_digest = self._compute_active_digest(epoch_id, active_legs)
+        summary = IntakeMaskSummary(
+            total_received=len(legs),
+            active_count=len(active_legs),
+            masked_count=len(legs) - len(active_legs),
+            future_leaked_count=0,
+            mask_breakdown=dict(sorted(mask_counts.items())),
+        )
+        return FilteredLegBatch(
+            epoch_id=epoch_id,
+            watermark_ts=watermark_ts,
+            legs=tuple(legs),
+            summary=summary,
+            active_digest=active_digest,
+        )
+
     def split_into_shards(
         self,
         candidates: Sequence[LegCandidate],

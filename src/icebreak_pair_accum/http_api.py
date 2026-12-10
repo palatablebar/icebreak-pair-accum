@@ -79,10 +79,12 @@ class PolarApiRouter:
                 if legs is None:
                     raise IntakeError("Request body must include 'legs' list")
                 flush = bool(payload.get("flush", True))
+                packing_mode = str(payload.get("packing_mode", "corridor_isolated"))
                 result = self._workflow.submit_convoy_batch(
                     batch_key=batch_key,
                     raw_legs=legs,
                     flush=flush,
+                    packing_mode=packing_mode,
                 )
                 return HTTPStatus.OK, result
             if upper_method == "POST" and path == "/api/v1/polar/rollback":

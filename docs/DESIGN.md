@@ -71,6 +71,12 @@ hull_escort_align     floe_drift_arbiter           |
 
 ## 4. Phase-2 演进预留
 
-1. **动态混合微批拼装对齐**：在 `packice_leg_intake` 与 `convoy_rank_merge` 之间预留 `bucket_packing_hint` 扩展字段，后续可支持多航道动态变长拼批与异构填充对齐。
+1. **动态混合微批拼装对齐（已落地）**：新增 DAG Level-0.5 子包 `bucket_packing`，在 `packice_leg_intake` 与 `convoy_rank_merge` 之间消费 `bucket_packing_hint`。接入与裁决仍对整批执行一次（水位、掩码、digest、softmax 按道分组不变），规划器只做一次按道分区，产出 `PackingPlan`、逐道 `CorridorRanking` 与隔离台账；各道贡献独立构建后交由单次定标整数 `reduce_contributions` 折叠，结果与逐道拆批独立提交位级一致，而提交记录、优化器步数与提交次数保持为一。
 2. **双版本影子回滚隔离**：`polar_epoch_store` 的 `polar_epochs` 表已保留 `mode` 与 `parent_epoch_id` 字段，后续可接入主备双版本并行影子打分与独立累积器隔离评估。
 3. **自适应离群分片降权与增量对账快照**：`floe_drift_arbiter` 与 `escort_checkpoints` 已预留 `corridor_digest` 与漂移审计统计结构，后续可扩展连续滑窗分片可信度降权与增量摘要对账。
+
+### 4.1 混批串航道问题的处置依据
+
+- 实测归约层（定标整数矩、按道 softmax、掩码零贡献）对拼批布局本就不敏感，`mixed` 与 `corridor_isolated` 的最终统计与权重位级相等；真正的脆弱面是「跨道共用提交/名次语义」与优化器按提交批归一。
+- 因此选择**单提交 + 逻辑逐道隔离**而非物理逐道拆批：前者保证名次与各道独立整批一致且只落一条幂等记录、一次优化器步；后者会产生碎批、多次 flush，使衰减学习率与 L2 限幅的步数发散，并放大 WAL 写放大。
+- 性能依据：对齐/裁决整批仅执行一次，按道分区在规划器内只做一次并被拼批计划、名次、台账共享；基准显示核心归约耗时与 v1 持平，新增耗时仅来自名次与隔离台账的记录组装，峰值内存随规模线性有界。

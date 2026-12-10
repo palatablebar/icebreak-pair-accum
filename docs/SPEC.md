@@ -61,5 +61,13 @@
 
 ## 5. 后续扩展兼容约定
 
-- `POST /api/v1/polar/convoys` 可在 Phase-2 兼容可选 `packing_mode` 与 `shadow_epoch_id` 字段，v1 未传入时默认采用单激活版本确定性归约。
+- `POST /api/v1/polar/convoys` 支持可选 `packing_mode`（`corridor_isolated` 默认；`mixed` 保留旧混批语义），在单条幂等提交内按航道逻辑隔离归约并输出逐道名次与隔离台账，v1 未传入时默认 `corridor_isolated` 且数值结果与旧版完全一致。
 - `escort_checkpoints` 已保留 `corridor_digest` 字段，可用于 Phase-2 增量对账快照比对与异常分片自适应降权审计。
+
+### 5.1 动态混合微批拼装契约（已实现）
+
+1. **拼批方式**：`corridor_isolated` 把一次提交在逻辑上切为按航道的独立整批，逐道独立归约后以定标整数结合/交换律关联合并；不产生额外提交记录、不增加优化器步数。`mixed` 保留单桶混批，两种模式的航道统计与排序权重位级一致。
+2. **名次输出**：响应体 `corridor_rankings` 按航道给出确定性名次（权重降序、规范键兜底排序），有效行权重和恒为 `1.0`；掩码、封冻、填充、零舱位与浮冰离群行 `rank=0`、权重 `0.0`，不占用名次。
+3. **隔离台账**：响应体 `isolation` 给出未来水位拦截、掩码（含 `ice_locked_corridor`/`padding_slot`/`zero_tonnage` 等明细）、浮冰隔离的总量与逐道分解，计数均派生自接入裁决结果，与拼批布局无关。
+4. **对账不变量**：中断续跑（同库重开）、乱序分片、同 `batch_key` 重放均对账一致；重放返回 `idempotent_replay: true` 且不新增 `convoy_commits` 记录，撤回仅回退有效贡献并保留隔离审计计数。
+5. **资源约束**：核心归约耗时与 v1 持平（名次/台账组装为唯一新增开销），峰值内存随批规模线性有界，不保留二次方历史缓存。
